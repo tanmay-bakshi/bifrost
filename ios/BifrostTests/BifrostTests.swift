@@ -51,7 +51,7 @@ final class BifrostTests: XCTestCase {
         address.tap()
         address.typeText(endpoint)
         app.buttons["connect"].tap()
-        app.tap()
+        app.staticTexts["sessionStatus"].tap()
         XCTAssertTrue(app.buttons["approve"].waitForExistence(timeout: 30))
         XCTAssertFalse(app.staticTexts["sessionStatus"].label == "Connected")
         app.buttons["approve"].tap()

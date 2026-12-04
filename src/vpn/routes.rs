@@ -134,8 +134,14 @@ pub(super) struct SystemCommandExecutor;
 
 impl CommandExecutor for SystemCommandExecutor {
     fn execute(&self, command: &CommandSpec) -> Result<CommandOutput> {
-        let output = Command::new(&command.program)
-            .args(&command.arguments)
+        let mut process = Command::new(&command.program);
+        process.args(&command.arguments);
+        #[cfg(target_os = "windows")]
+        if command.program.eq_ignore_ascii_case("powershell.exe") {
+            // Inheriting PowerShell 7's PSModulePath breaks Windows PowerShell 5.1 module autoloading.
+            process.env_remove("PSModulePath");
+        }
+        let output = process
             .output()
             .with_context(|| format!("failed to start `{}`", command.display()))?;
         Ok(CommandOutput {
@@ -6066,16 +6072,19 @@ mod tests {
             }
         }
 
-        let mut script = tempfile::Builder::new().suffix(".ps1").tempfile().unwrap();
-        script
-            .write_all(include_bytes!("windows_resource_test.ps1"))
-            .unwrap();
+        let script_dir = tempfile::tempdir().unwrap();
+        let script_path = script_dir.path().join("windows_resource_test.ps1");
+        fs::write(&script_path, include_bytes!("windows_resource_test.ps1")).unwrap();
         let program = if cfg!(target_os = "windows") {
             "powershell.exe"
         } else {
             "pwsh"
         };
-        let mut child = Command::new(program)
+        let mut process = Command::new(program);
+        if cfg!(target_os = "windows") {
+            process.env_remove("PSModulePath");
+        }
+        let mut child = process
             .args([
                 "-NoLogo",
                 "-NoProfile",
@@ -6084,7 +6093,7 @@ mod tests {
                 "Bypass",
                 "-File",
             ])
-            .arg(script.path())
+            .arg(&script_path)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

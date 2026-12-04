@@ -229,7 +229,15 @@ jobs:
             --join-token ios-ui-test --socks-only 127.0.0.1:17080 \
             --handshake-timeout-seconds 120 > "$RUNNER_TEMP/bifrost-consumer.log" 2>&1 &
           consumer_pid=$!
-          trap 'kill "$consumer_pid" 2>/dev/null || true' EXIT
+          cleanup() {
+            exit_code=$?
+            kill "$consumer_pid" 2>/dev/null || true
+            if [ "$exit_code" -ne 0 ] && [ -f "$RUNNER_TEMP/bifrost-consumer.log" ]; then
+              echo "--- bifrost-consumer.log ---"
+              cat "$RUNNER_TEMP/bifrost-consumer.log"
+            fi
+          }
+          trap cleanup EXIT
           simulator_id=$(xcrun simctl list devices available -j | python3 -c '
           import json, sys
           devices = json.load(sys.stdin)["devices"]

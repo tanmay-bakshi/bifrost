@@ -173,6 +173,9 @@ async fn run_sessions<H: PeerHandler>(
         };
         match established {
             Ok((connection, session, settings)) => {
+                if settings.is_none() {
+                    endpoint.shutdown().await?;
+                }
                 handler.event(PeerEvent::Connected);
                 // The connection owns listener admission until capability execution and cleanup finish.
                 let result = handler.serve(connection, session, shutdown.clone()).await;
