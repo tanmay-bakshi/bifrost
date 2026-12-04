@@ -3592,10 +3592,10 @@ fn secure_windows_path(path: &Path) -> Result<()> {
             "/inheritance:r",
             "/grant:r",
             "*S-1-5-18:F",
+            "/grant:r",
             "*S-1-5-32-544:F",
-            "/C",
         ],
-        vec![path, "/setowner", "*S-1-5-32-544", "/C"],
+        vec![path, "/setowner", "*S-1-5-32-544"],
     ] {
         run_required(
             &SystemCommandExecutor,
@@ -3613,18 +3613,14 @@ fn validate_windows_path_security(path: &Path) -> Result<()> {
         .replace('\'', "''");
     let script = format!(
         "$acl = Get-Acl -LiteralPath '{literal}' -ErrorAction Stop; \
-         $owner = $acl.Owner; \
-         try {{ \
-             $owner = ([System.Security.Principal.NTAccount]$owner).Translate( \
-                 [System.Security.Principal.SecurityIdentifier]).Value \
-         }} catch {{}}; \
+         $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; \
          $allowed = @('S-1-5-18','S-1-5-32-544'); \
          $write = [int][System.Security.AccessControl.FileSystemRights]::Write \
              -bor [int][System.Security.AccessControl.FileSystemRights]::Delete \
              -bor [int][System.Security.AccessControl.FileSystemRights]::ChangePermissions \
              -bor [int][System.Security.AccessControl.FileSystemRights]::TakeOwnership; \
          $unsafe = @($acl.Access | Where-Object {{ \
-             $sid = $_.IdentityReference; \
+             $sid = $_.IdentityReference.Value; \
              try {{ \
                  $sid = $_.IdentityReference.Translate( \
                      [System.Security.Principal.SecurityIdentifier]).Value \
@@ -3632,13 +3628,20 @@ fn validate_windows_path_security(path: &Path) -> Result<()> {
              $_.AccessControlType -eq 'Allow' -and $sid -notin $allowed \
                  -and (([int]$_.FileSystemRights -band $write) -ne 0) \
          }}); \
-         if ($owner -in $allowed -and $unsafe.Count -eq 0) {{ 'secure' }}"
+         if ($owner -in $allowed -and $unsafe.Count -eq 0) {{ 'secure' }} \
+         else {{ \
+             $entries = @($unsafe | ForEach-Object {{ \
+                 \"$($_.IdentityReference):$($_.FileSystemRights)\" \
+             }}) -join ', '; \
+             \"insecure owner=$owner unsafe=[$entries]\" \
+         }}"
     );
     let output = run_required(&SystemCommandExecutor, &powershell(script))?;
     if output.trim() != "secure" {
         bail!(
-            "VPN recovery journal path {} is writable by a non-administrator",
-            path.display()
+            "VPN recovery journal path {} is writable by a non-administrator ({})",
+            path.display(),
+            output.trim()
         );
     }
     Ok(())
