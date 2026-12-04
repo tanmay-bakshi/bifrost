@@ -136,10 +136,38 @@ async fn run_sessions<H: PeerHandler>(
             if !connection.encrypted {
                 handler.event(PeerEvent::UnencryptedTransport);
             }
-            let negotiation = tokio::time::timeout(
-                config.handshake_timeout,
-                negotiate(&mut connection, handler, &mut hello, &mut approval),
-            )
+            let peer_hello = if connection.waiting_for_peer {
+                tokio::time::timeout(
+                    config.handshake_timeout,
+                    send_packet(
+                        &mut connection.websocket,
+                        &ControlPacket::PeerHello(Box::new(hello.clone())),
+                    ),
+                )
+                .await
+                .context("peer handshake timed out")??;
+                match receive_control(&mut connection.websocket).await? {
+                    ControlPacket::PeerHello(peer) => Some(*peer),
+                    _ => bail!("expected peer hello"),
+                }
+            } else {
+                None
+            };
+            let negotiation = tokio::time::timeout(config.handshake_timeout, async {
+                match peer_hello {
+                    Some(peer) => {
+                        negotiate_received(
+                            &mut connection,
+                            handler,
+                            &mut hello,
+                            &mut approval,
+                            peer,
+                        )
+                        .await
+                    }
+                    None => negotiate(&mut connection, handler, &mut hello, &mut approval).await,
+                }
+            })
             .await
             .context("peer handshake timed out")
             .and_then(|result| result);

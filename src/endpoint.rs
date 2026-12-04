@@ -22,7 +22,10 @@ use tokio_util::task::AbortOnDropHandle;
 use url::{Url, form_urlencoded};
 
 use crate::websocket::{AddressedTransport, WebSocketTransport};
-use crate::{DEFAULT_CONNECT_PATH, DEFAULT_HEALTH_PATH, PeerWebSocket, websocket_config};
+use crate::{
+    DEFAULT_CONNECT_PATH, DEFAULT_HEALTH_PATH, PeerWebSocket, RENDEZVOUS_STATE_HEADER,
+    RENDEZVOUS_STATE_WAITING, websocket_config,
+};
 
 /// Determines how a peer obtains a connection, independently of its capabilities.
 #[derive(Clone)]
@@ -43,6 +46,7 @@ pub struct PeerConnection {
     pub local_address: SocketAddr,
     pub peer_address: SocketAddr,
     pub encrypted: bool,
+    pub(crate) waiting_for_peer: bool,
     pub(crate) admission: Option<OwnedSemaphorePermit>,
 }
 
@@ -144,9 +148,14 @@ impl Endpoint {
     pub(crate) async fn next(&mut self) -> Result<PeerConnection> {
         match self {
             Self::Connect { url, extra_roots } => {
-                let (websocket, _) =
+                let (websocket, response) =
                     crate::connect_async_with_env_proxy_and_extra_roots(url, extra_roots.clone())
                         .await?;
+                let waiting_for_peer = response
+                    .headers()
+                    .get(RENDEZVOUS_STATE_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    == Some(RENDEZVOUS_STATE_WAITING);
                 let addresses = match websocket.get_ref() {
                     MaybeTlsStream::Plain(stream) => stream.addresses(),
                     MaybeTlsStream::Rustls(stream) => stream.get_ref().0.addresses(),
@@ -157,6 +166,7 @@ impl Endpoint {
                     local_address: addresses.0,
                     peer_address: addresses.1,
                     encrypted: url.scheme() == "wss",
+                    waiting_for_peer,
                     admission: None,
                 })
             }
@@ -254,7 +264,7 @@ async fn run_listener(
                     let stream: Box<dyn WebSocketTransport> = Box::new(AddressedTransport::new(TokioIo::new(upgraded), job.local, job.peer));
                     let websocket = WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(stream), Role::Server, Some(websocket_config())).await;
                     sender.send(PeerConnection { websocket, local_address: job.local, peer_address: job.peer,
-                        encrypted: false, admission: Some(job.permit) }).await.map_err(|_| anyhow::anyhow!("peer receiver closed"))
+                        encrypted: false, waiting_for_peer: false, admission: Some(job.permit) }).await.map_err(|_| anyhow::anyhow!("peer receiver closed"))
                 });
             }
             result = connections.join_next(), if !connections.is_empty() => {

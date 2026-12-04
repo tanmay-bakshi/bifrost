@@ -88,6 +88,8 @@ jobs:
       - if: matrix.os == 'windows-latest'
         run: cargo test --locked endpoint::tests -- --nocapture
       - if: matrix.os == 'windows-latest'
+        run: cargo test --locked broker::tests -- --nocapture
+      - if: matrix.os == 'windows-latest'
         run: cargo test --locked socks::tests -- --nocapture
       - if: matrix.os == 'windows-latest'
         run: cargo test --locked websocket::tests -- --nocapture

@@ -11,6 +11,7 @@ Capability roles and connection roles are independent:
 | Provider | Supplies approved access to its environment | Connect or listen |
 | Consumer | Uses a provider through SSH, SOCKS, or a system VPN | Connect or listen |
 | Relay | Consumes an approved upstream network and provides it to downstream peers | Connect or listen upstream; listen downstream |
+| Broker | Pairs connecting peers by shared join token and forwards WebSockets transparently | Listen |
 
 The side accepting a WebSocket does not determine which environment supplies access. Providers
 approve access before capability execution begins. Consumers choose the requested capability.
@@ -33,7 +34,25 @@ bifrost access --listen 0.0.0.0:7071 --join-token 'shared-token' \
 bifrost provide --connect 'ws://consumer-host:7071/connect?token=shared-token'
 ```
 
-Both arrangements expose the same network capability. Replace `--socks-only` with `--vpn` for
+Both peers connecting through a hosted broker (when neither side can accept inbound connections):
+
+```sh
+# Hosted intermediary (optionally behind a TLS reverse proxy):
+bifrost broker --listen 0.0.0.0:7071
+
+# Both sides connect using the same join token:
+bifrost provide --connect 'wss://broker.example/connect?token=room-secret'
+bifrost access --connect 'wss://broker.example/connect?token=room-secret' \
+  --socks-only 127.0.0.1:1080
+```
+
+The broker pairs any number of concurrent peer connections by matching their `token` query
+parameter and forwards WebSocket frames transparently. It does not inspect, limit, or enforce
+peer roles, capabilities (SSH, SOCKS, VPN, Relay, or iOS), policies, or reconnection settings.
+A waiting peer stays connected until its counterpart joins or the peer disconnects. The broker
+exposes generic status at `/` and `/healthz` (`waiting` and `active` counts only, without tokens).
+
+All three arrangements expose the same capability model. Replace `--socks-only` with `--vpn` for
 system routing, or omit both to request SSH access. The provider sees the consumer label, requested
 capability, and network selectors before granting access.
 

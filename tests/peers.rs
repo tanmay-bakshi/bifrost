@@ -736,3 +736,145 @@ async fn relay_listening_upstream_uses_the_connecting_providers_network() {
     let (_consumer, socks) = access_network(&downstream).await;
     socks_echo(socks, echo).await;
 }
+
+#[tokio::test]
+async fn broker_pairs_multiple_concurrent_sessions_without_enforcing_peer_configs() {
+    tokio::time::timeout(DEADLINE, async {
+        let (echo, _echo) = echo_service().await;
+        let broker = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &["broker", "--listen", "127.0.0.1:0"],
+        );
+        let output = broker
+            .wait_for("Bifrost broker listening on http://", 1)
+            .await;
+        let broker_address = printed_address(&output, "Bifrost broker listening on http://");
+
+        // Pair 1: SOCKS5 network access (provider joins first, consumer second).
+        let room_socks = format!("ws://{broker_address}/connect?token=room-socks");
+        let _provider_socks = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &["provide", "--connect", &room_socks, "--approve-session"],
+        );
+        let (_consumer_socks, socks_a) = access_network(&room_socks).await;
+
+        // Pair 2: SSH access (consumer joins first and waits longer than handshake_timeout).
+        let room_ssh = format!("ws://{broker_address}/connect?token=room-ssh");
+        let consumer_ssh = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &[
+                "access",
+                "--connect",
+                &room_ssh,
+                "--ssh-listen",
+                "127.0.0.1:0",
+                "--handshake-timeout-seconds",
+                "1",
+            ],
+        );
+        consumer_ssh
+            .wait_for("waiting for peer connection", 1)
+            .await;
+        tokio::time::sleep(Duration::from_millis(1300)).await;
+        let _provider_ssh = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &["provide", "--connect", &room_ssh, "--approve-session"],
+        );
+        let ssh_output = consumer_ssh.wait_for("SSH proxy listening on ", 1).await;
+        let ssh_address = printed_address(&ssh_output, "SSH proxy listening on ");
+        let mut ssh_probe = TcpStream::connect(ssh_address).await.unwrap();
+        let mut banner = [0; 4];
+        ssh_probe.read_exact(&mut banner).await.unwrap();
+        assert_eq!(&banner, b"SSH-");
+
+        // Pair 3: Policy-restricted SOCKS5 network access on the same broker concurrently.
+        let room_scoped = format!("ws://{broker_address}/connect?token=room-scoped");
+        let _provider_scoped = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &["provide", "--connect", &room_scoped, "--approve-session"],
+        );
+        let consumer_scoped = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &[
+                "access",
+                "--connect",
+                &room_scoped,
+                "--socks-only",
+                "127.0.0.1:0",
+                "--include-cidr",
+                "127.0.0.1/32",
+            ],
+        );
+        let scoped_output = consumer_scoped
+            .wait_for("SOCKS5 proxy listening on ", 1)
+            .await;
+        let socks_b = printed_address(&scoped_output, "SOCKS5 proxy listening on ");
+
+        // Both SOCKS sessions work simultaneously through the same broker.
+        socks_echo(socks_a, echo).await;
+        socks_echo(socks_b, echo).await;
+    })
+    .await
+    .expect("brokered concurrent sessions did not complete");
+}
+
+#[tokio::test]
+async fn brokered_peers_recover_transport_loss_over_shared_token() {
+    tokio::time::timeout(DEADLINE, async {
+        let (echo, _echo) = echo_service().await;
+        let broker = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &["broker", "--listen", "127.0.0.1:0"],
+        );
+        let output = broker
+            .wait_for("Bifrost broker listening on http://", 1)
+            .await;
+        let broker_address = printed_address(&output, "Bifrost broker listening on http://");
+        let proxy = FaultProxy::start(broker_address).await;
+        proxy.restore();
+        let room = format!("ws://{}/connect?token=reconnect-room", proxy.address);
+
+        let _provider = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &[
+                "provide",
+                "--connect",
+                &room,
+                "--approve-session",
+                "--reconnect",
+                "--reconnect-interval-seconds",
+                "1",
+                "--reconnect-timeout-seconds",
+                "8",
+            ],
+        );
+        let consumer = Process::spawn(
+            env!("CARGO_BIN_EXE_bifrost"),
+            &[
+                "access",
+                "--connect",
+                &room,
+                "--socks-only",
+                "127.0.0.1:0",
+                "--reconnect",
+                "--reconnect-interval-seconds",
+                "1",
+                "--reconnect-timeout-seconds",
+                "8",
+            ],
+        );
+        let output = consumer.wait_for("SOCKS5 proxy listening on ", 1).await;
+        let socks = printed_address(&output, "SOCKS5 proxy listening on ");
+        socks_echo(socks, echo).await;
+
+        proxy.disconnect();
+        consumer
+            .wait_for("for the approved peer to reconnect", 1)
+            .await;
+        proxy.restore();
+        consumer.wait_for("support session connected", 2).await;
+        socks_echo(socks, echo).await;
+    })
+    .await
+    .expect("brokered reconnection did not complete");
+}

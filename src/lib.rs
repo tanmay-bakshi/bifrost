@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod access;
+mod broker;
 mod control;
 mod debug;
 mod domain;
@@ -20,6 +21,9 @@ mod vpn;
 mod websocket;
 
 pub use access::{AccessMode, Consumer};
+pub use broker::{
+    Broker, RENDEZVOUS_STATE_HEADER, RENDEZVOUS_STATE_PAIRED, RENDEZVOUS_STATE_WAITING, run_broker,
+};
 pub use control::{
     AccessDecision, AccessRequest, Capability, ControlPacket, PeerHello, PeerMetadata, PeerRole,
     recv_packet, send_packet,
