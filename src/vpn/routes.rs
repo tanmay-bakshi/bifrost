@@ -3587,9 +3587,15 @@ fn secure_windows_path(path: &Path) -> Result<()> {
         .to_str()
         .context("VPN recovery journal path is not valid Unicode")?;
     for arguments in [
-        vec![path, "/inheritance:r"],
+        vec![
+            path,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:F",
+            "*S-1-5-32-544:F",
+            "/C",
+        ],
         vec![path, "/setowner", "*S-1-5-32-544", "/C"],
-        vec![path, "/grant:r", "*S-1-5-18:F", "*S-1-5-32-544:F", "/C"],
     ] {
         run_required(
             &SystemCommandExecutor,
@@ -4128,8 +4134,12 @@ mod tests {
     }
 
     fn journal_store(temp: &TempDir) -> JournalStore {
+        #[cfg(target_os = "windows")]
+        let path = temp.path().join("journal").join("state.jsonl");
+        #[cfg(not(target_os = "windows"))]
+        let path = temp.path().join("state.jsonl");
         JournalStore {
-            path: temp.path().join("state.jsonl"),
+            path,
             #[cfg(unix)]
             owner_uid: {
                 use std::os::unix::fs::MetadataExt;

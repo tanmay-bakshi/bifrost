@@ -4,7 +4,7 @@ set -euo pipefail
 
 readonly target="x86_64-pc-windows-msvc"
 readonly rust_toolchain="1.91.0"
-readonly cargo_xwin_version="0.21.4"
+readonly cargo_xwin_version="0.24.2"
 
 script_directory="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repository_root="$(cd "$script_directory/.." && pwd)"

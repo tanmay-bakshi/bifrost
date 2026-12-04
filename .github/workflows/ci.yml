@@ -45,11 +45,11 @@ jobs:
           rustup toolchain install 1.91.0 \
             --profile minimal \
             --target x86_64-pc-windows-msvc
-          cargo install --locked --version 0.21.4 cargo-xwin
+          cargo install --locked --version 0.24.2 cargo-xwin
       - uses: actions/cache@v4
         with:
           path: ~/Library/Caches/cargo-xwin
-          key: cargo-xwin-${{ runner.os }}-${{ runner.arch }}-0.21.4
+          key: cargo-xwin-${{ runner.os }}-${{ runner.arch }}-0.24.2
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows-cross-x86_64-msvc
