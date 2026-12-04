@@ -11,10 +11,10 @@ use ipnet::IpNet;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 
 use bifrost::{
-    AccessMode, Consumer, EndpointConfig, NetworkPolicy, PeerConfig, ProviderOptions,
-    ReconnectOptions, Relay, Shutdown, TerminalProvider, gather_environment, generate_join_token,
-    harden_dynamic_library_search, load_consumer_key, normalize_websocket_url, run_peer,
-    run_provider,
+    AccessMode, Broker, Consumer, DEFAULT_CONNECT_PATH, EndpointConfig, NetworkPolicy, PeerConfig,
+    ProviderOptions, ReconnectOptions, Relay, Shutdown, TerminalProvider, gather_environment,
+    generate_join_token, harden_dynamic_library_search, load_consumer_key, normalize_websocket_url,
+    run_peer, run_provider,
 };
 
 #[derive(Parser, Debug)]
@@ -36,6 +36,8 @@ enum Command {
     Access(Access),
     /// Share an approved upstream network with independently approved downstream peers.
     Relay(RelayOptions),
+    /// Broker WebSocket connections between peers connecting with a shared join token.
+    Broker(BrokerOptions),
 }
 
 #[derive(Args, Debug)]
@@ -134,6 +136,13 @@ struct RelayOptions {
     include_domain: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+struct BrokerOptions {
+    /// HTTP rendezvous address. TLS may be terminated by a reverse proxy.
+    #[arg(long)]
+    listen: SocketAddr,
+}
+
 fn nonempty_token(value: &str) -> Result<String, String> {
     if value.is_empty() {
         return Err("join token must not be empty".to_string());
@@ -189,9 +198,17 @@ fn main() -> Result<()> {
 async fn run() -> Result<()> {
     let command = Cli::parse().command;
     let shutdown = Shutdown::new()?;
+    if let Command::Broker(options) = command {
+        let broker = Broker::bind(options.listen).await?;
+        let address = broker.local_addr();
+        println!("Bifrost broker listening on http://{address}");
+        println!("broker websocket endpoint: ws://{address}{DEFAULT_CONNECT_PATH}?token=<token>");
+        return broker.run(shutdown.token).await;
+    }
     let metadata = gather_environment()?;
     let node_id = generate_join_token();
     match command {
+        Command::Broker(_) => unreachable!("broker handled before gathering peer environment"),
         Command::Provide(options) => {
             let reconnect = options.lifecycle.reconnection.settings()?;
             let config = PeerConfig {
@@ -303,6 +320,11 @@ mod tests {
                 .is_err()
             );
         }
+        assert!(Cli::try_parse_from(["bifrost", "broker", "--listen", "0.0.0.0:7071"]).is_ok());
+        assert!(Cli::try_parse_from(["bifrost", "broker"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bifrost", "broker", "--connect", "ws://localhost:7071"]).is_err()
+        );
     }
 
     #[test]
