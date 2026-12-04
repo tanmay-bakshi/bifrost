@@ -3583,26 +3583,20 @@ fn validate_unix_journal_directory(path: &Path, owner_uid: u32) -> Result<()> {
 
 #[cfg(target_os = "windows")]
 fn secure_windows_path(path: &Path) -> Result<()> {
-    let path = path
+    let literal = path
         .to_str()
-        .context("VPN recovery journal path is not valid Unicode")?;
-    for arguments in [
-        vec![
-            path,
-            "/inheritance:r",
-            "/grant:r",
-            "*S-1-5-18:F",
-            "/grant:r",
-            "*S-1-5-32-544:F",
-        ],
-        vec![path, "/setowner", "*S-1-5-32-544"],
-    ] {
-        run_required(
-            &SystemCommandExecutor,
-            &CommandSpec::new("icacls.exe", arguments),
-        )?;
-    }
-    validate_windows_path_security(Path::new(path))
+        .context("VPN recovery journal path is not valid Unicode")?
+        .replace('\'', "''");
+    let script = format!(
+        "$item = Get-Item -LiteralPath '{literal}' -Force -ErrorAction Stop; \
+         $acl = Get-Acl -LiteralPath '{literal}' -ErrorAction Stop; \
+         $sddl = if ($item.PSIsContainer) {{ 'O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' }} \
+             else {{ 'O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)' }}; \
+         $acl.SetSecurityDescriptorSddlForm($sddl); \
+         Set-Acl -LiteralPath '{literal}' -AclObject $acl -ErrorAction Stop"
+    );
+    run_required(&SystemCommandExecutor, &powershell(script))?;
+    validate_windows_path_security(path)
 }
 
 #[cfg(target_os = "windows")]
