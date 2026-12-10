@@ -5,7 +5,7 @@ use russh::keys::{PrivateKey, ssh_key};
 use tempfile::{TempDir, tempdir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
 use tokio::net::TcpStream;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::{
@@ -18,7 +18,7 @@ use crate::shell::remote::run_remote_shell_server;
 
 struct Harness {
     listener: DynamicForwardListener,
-    session: Arc<Mutex<russh::client::Handle<NoopClientHandler>>>,
+    session: Arc<RwLock<russh::client::Handle<NoopClientHandler>>>,
     _server: AbortOnDropHandle<anyhow::Result<()>>,
     _home: TempDir,
 }
@@ -36,7 +36,7 @@ impl Harness {
             home.path().to_path_buf(),
             ShellLaunch::detect_for_current_platform().unwrap(),
         )));
-        let session = Arc::new(Mutex::new(
+        let session = Arc::new(RwLock::new(
             connect_authenticated_client_transport(client_io, "support-user", key)
                 .await
                 .unwrap(),

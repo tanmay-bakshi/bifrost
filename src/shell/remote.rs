@@ -12,17 +12,18 @@ use portable_pty::{
 };
 use russh::keys::{PrivateKey, PublicKey, ssh_key};
 use russh::server::{self, Auth, Msg, Session};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, ChannelOpenFailure};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as AsyncMutex, mpsc as tokio_mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc as tokio_mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::debug::debug_log;
 use crate::platform::ShellLaunch;
 
 use super::common::{
-    SESSION_INPUT_CHANNEL_CAPACITY, SESSION_OUTPUT_CHANNEL_CAPACITY, SSH_EXTENDED_DATA_STDERR,
-    debug_public_key, same_public_key,
+    DIRECT_TCPIP_CONNECT_TIMEOUT, MAX_DIRECT_TCPIP_CHANNELS, SESSION_INPUT_CHANNEL_CAPACITY,
+    SESSION_OUTPUT_CHANNEL_CAPACITY, SSH_EXTENDED_DATA_STDERR, debug_public_key, same_public_key,
 };
 use super::forwarding::bridge_ssh_channel_with_tcp_stream;
 
@@ -52,12 +53,16 @@ where
 
     let shell_states: Arc<AsyncMutex<HashMap<ChannelId, SessionChannelState>>> =
         Arc::new(AsyncMutex::new(HashMap::new()));
+    let cancellation = CancellationToken::new();
+    let _cancel_on_drop = cancellation.clone().drop_guard();
     let handler = RemoteShellHandler {
         allowed_username,
         allowed_public_key,
         working_directory,
         shell,
         shell_states: Arc::clone(&shell_states),
+        direct_tcpip_permits: Arc::new(Semaphore::new(MAX_DIRECT_TCPIP_CHANNELS)),
+        cancellation,
     };
 
     let running_session = server::run_stream(config, io, handler)
@@ -159,6 +164,8 @@ struct RemoteShellHandler {
     working_directory: PathBuf,
     shell: ShellLaunch,
     shell_states: Arc<AsyncMutex<HashMap<ChannelId, SessionChannelState>>>,
+    direct_tcpip_permits: Arc<Semaphore>,
+    cancellation: CancellationToken,
 }
 
 impl RemoteShellHandler {
@@ -560,35 +567,69 @@ impl server::Handler for RemoteShellHandler {
         reply: server::ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let port = match u16::try_from(port_to_connect) {
-            Ok(port) => port,
-            Err(_) => {
-                debug_log(format!(
-                    "rejecting direct-tcpip request with invalid port {port_to_connect}"
-                ));
-                return Ok(());
-            }
+        let Some(port) = u16::try_from(port_to_connect)
+            .ok()
+            .filter(|port| *port != 0)
+        else {
+            debug_log(format!(
+                "rejecting direct-tcpip request with invalid port {port_to_connect}"
+            ));
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
         };
-        let outbound = match TcpStream::connect((host_to_connect, port)).await {
-            Ok(stream) => stream,
-            Err(error) => {
-                debug_log(format!(
-                    "failed to connect direct-tcpip target {host_to_connect}:{port} from \
-                     {originator_address}:{originator_port}: {error}"
-                ));
-                return Ok(());
-            }
+        let Ok(permit) = Arc::clone(&self.direct_tcpip_permits).try_acquire_owned() else {
+            debug_log(format!(
+                "rejecting direct-tcpip request {host_to_connect}:{port}: channel limit reached"
+            ));
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
         };
-        debug_log(format!(
-            "accepted direct-tcpip request {host_to_connect}:{port} from \
-             {originator_address}:{originator_port}"
-        ));
+        let host_to_connect = host_to_connect.to_string();
+        let originator_address = originator_address.to_string();
+        let cancellation = self.cancellation.clone();
         tokio::spawn(async move {
-            if let Err(error) = bridge_ssh_channel_with_tcp_stream(channel, outbound).await {
+            let _permit = permit;
+            let connect_result = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+                result = tokio::time::timeout(
+                    DIRECT_TCPIP_CONNECT_TIMEOUT,
+                    TcpStream::connect((host_to_connect.as_str(), port)),
+                ) => result,
+            };
+            let outbound = match connect_result {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(error)) => {
+                    debug_log(format!(
+                        "failed to connect direct-tcpip target {host_to_connect}:{port} from \
+                         {originator_address}:{originator_port}: {error}"
+                    ));
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+                Err(_) => {
+                    debug_log(format!(
+                        "timed out connecting direct-tcpip target {host_to_connect}:{port} from \
+                         {originator_address}:{originator_port}"
+                    ));
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+            };
+            let _ = outbound.set_nodelay(true);
+            debug_log(format!(
+                "accepted direct-tcpip request {host_to_connect}:{port} from \
+                 {originator_address}:{originator_port}"
+            ));
+            reply.accept().await;
+            if let Err(error) =
+                bridge_ssh_channel_with_tcp_stream(channel, outbound, cancellation).await
+            {
                 debug_log(format!("direct-tcpip bridge failed: {error:#}"));
             }
         });
-        reply.accept().await;
         Ok(())
     }
 

@@ -5,8 +5,9 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use russh::client;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::RwLock;
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use crate::debug::debug_log;
 use crate::socks::{
@@ -26,6 +27,7 @@ mod tests;
 pub(super) struct DynamicForwardListener {
     listen_addr: SocketAddr,
     task: JoinHandle<()>,
+    cancellation: CancellationToken,
 }
 
 impl DynamicForwardListener {
@@ -34,6 +36,7 @@ impl DynamicForwardListener {
     }
 
     pub(super) async fn shutdown(mut self) {
+        self.cancellation.cancel();
         self.task.abort();
         let _ = (&mut self.task).await;
     }
@@ -41,23 +44,27 @@ impl DynamicForwardListener {
 
 impl Drop for DynamicForwardListener {
     fn drop(&mut self) {
+        self.cancellation.cancel();
         self.task.abort();
     }
 }
 
 pub(super) async fn start_dynamic_forward_listener(
-    session: Arc<AsyncMutex<client::Handle<NoopClientHandler>>>,
+    session: Arc<RwLock<client::Handle<NoopClientHandler>>>,
     listener: Arc<TcpListener>,
 ) -> Result<DynamicForwardListener> {
     let bound_addr = listener
         .local_addr()
         .context("failed to read dynamic forward listener address")?;
+    let cancellation = CancellationToken::new();
+    let cancelled = cancellation.clone();
     let task = tokio::spawn(async move {
         // The listener owns accepted connections, including incomplete negotiations.
         // Dropping its JoinSet aborts them when the session tears down the listener.
         let mut connections = JoinSet::new();
         loop {
             let accept_result = tokio::select! {
+                _ = cancelled.cancelled() => break,
                 accepted = listener.accept(), if connections.len() < MAX_DYNAMIC_FORWARD_CONNECTIONS => accepted,
                 completed = connections.join_next(), if !connections.is_empty() => {
                     if let Some(Err(error)) = completed {
@@ -75,8 +82,11 @@ pub(super) async fn start_dynamic_forward_listener(
             };
             debug_log(format!("accepted SOCKS client from {remote_addr}"));
             let session = Arc::clone(&session);
+            let cancellation = cancelled.clone();
             connections.spawn(async move {
-                if let Err(error) = handle_dynamic_forward_connection(stream, session).await {
+                if let Err(error) =
+                    handle_dynamic_forward_connection(stream, session, cancellation).await
+                {
                     debug_log(format!("SOCKS client handling failed: {error:#}"));
                 }
             });
@@ -85,12 +95,14 @@ pub(super) async fn start_dynamic_forward_listener(
     Ok(DynamicForwardListener {
         listen_addr: bound_addr,
         task,
+        cancellation,
     })
 }
 
 async fn handle_dynamic_forward_connection(
     mut stream: TcpStream,
-    session: Arc<AsyncMutex<client::Handle<NoopClientHandler>>>,
+    session: Arc<RwLock<client::Handle<NoopClientHandler>>>,
+    cancellation: CancellationToken,
 ) -> Result<()> {
     let target = tokio::time::timeout(
         SOCKS_NEGOTIATION_TIMEOUT,
@@ -106,7 +118,7 @@ async fn handle_dynamic_forward_connection(
         target.host, target.port, originator_addr
     ));
     let channel_result = {
-        let session_guard = session.lock().await;
+        let session_guard = session.read().await;
         session_guard
             .channel_open_direct_tcpip(
                 target.host.clone(),
@@ -131,7 +143,7 @@ async fn handle_dynamic_forward_connection(
     write_socks5_response(&mut stream, SOCKS_REPLY_SUCCESS, None)
         .await
         .context("failed to send SOCKS connect success")?;
-    bridge_ssh_channel_with_tcp_stream(channel, stream)
+    bridge_ssh_channel_with_tcp_stream(channel, stream, cancellation)
         .await
         .context("SOCKS tunnel failed")
 }

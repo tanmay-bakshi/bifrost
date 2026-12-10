@@ -7,15 +7,18 @@ use anyhow::{Context, Result};
 use russh::client;
 use russh::keys::{PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session};
-use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use russh::{
+    Channel, ChannelId, ChannelMsg, ChannelOpenFailure, ChannelReadHalf, ChannelWriteHalf,
+};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, RwLock, Semaphore, mpsc};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 use crate::debug::debug_log;
 
-use super::common::{NoopClientHandler, same_public_key};
+use super::common::{MAX_DIRECT_TCPIP_CHANNELS, NoopClientHandler, same_public_key};
+use super::forwarding::bridge_ssh_channels;
 
 pub(super) struct SshProxyListener {
     listen_addr: SocketAddr,
@@ -89,7 +92,7 @@ async fn run_local_ssh_proxy_connection(
 }
 
 pub(super) async fn start_ssh_proxy_listener(
-    upstream_session: Arc<AsyncMutex<client::Handle<NoopClientHandler>>>,
+    upstream_session: Arc<RwLock<client::Handle<NoopClientHandler>>>,
     listener: Arc<TcpListener>,
     host_key: Arc<PrivateKey>,
     allowed_username: String,
@@ -101,6 +104,7 @@ pub(super) async fn start_ssh_proxy_listener(
     let config = build_ssh_proxy_server_config(&host_key);
     let cancellation = CancellationToken::new();
     let cancelled = cancellation.clone();
+    let direct_tcpip_permits = Arc::new(Semaphore::new(MAX_DIRECT_TCPIP_CHANNELS));
     let task = tokio::spawn(async move {
         let mut connections = JoinSet::new();
         loop {
@@ -120,18 +124,21 @@ pub(super) async fn start_ssh_proxy_listener(
                 "accepted local SSH proxy client from {remote_addr}"
             ));
             let config = Arc::clone(&config);
-            let cancellation = cancelled.clone();
+            let connection_cancellation = cancelled.child_token();
             let handler = LocalSshProxyHandler {
                 allowed_username: allowed_username.clone(),
                 allow_unauthenticated: remote_addr.ip().is_loopback(),
                 allowed_public_key: allowed_public_key.clone(),
                 upstream_session: Arc::clone(&upstream_session),
                 channels: Arc::new(AsyncMutex::new(HashMap::new())),
-                cancellation: cancelled.clone(),
+                direct_tcpip_permits: Arc::clone(&direct_tcpip_permits),
+                cancellation: connection_cancellation.clone(),
             };
             connections.spawn(async move {
+                let _cancel_on_drop = connection_cancellation.clone().drop_guard();
                 if let Err(error) =
-                    run_local_ssh_proxy_connection(stream, config, handler, cancellation).await
+                    run_local_ssh_proxy_connection(stream, config, handler, connection_cancellation)
+                        .await
                 {
                     debug_log(format!("local SSH proxy connection failed: {error:#}"));
                 }
@@ -156,8 +163,9 @@ struct LocalSshProxyHandler {
     allowed_username: String,
     allow_unauthenticated: bool,
     allowed_public_key: PublicKey,
-    upstream_session: Arc<AsyncMutex<client::Handle<NoopClientHandler>>>,
+    upstream_session: Arc<RwLock<client::Handle<NoopClientHandler>>>,
     channels: Arc<AsyncMutex<HashMap<ChannelId, ProxiedSessionChannel>>>,
+    direct_tcpip_permits: Arc<Semaphore>,
     cancellation: CancellationToken,
 }
 
@@ -308,7 +316,7 @@ impl server::Handler for LocalSshProxyHandler {
     ) -> Result<(), Self::Error> {
         let local_channel = channel.id();
         let upstream_channel = {
-            let session_guard = self.upstream_session.lock().await;
+            let session_guard = self.upstream_session.read().await;
             session_guard.channel_open_session().await
         };
         let upstream_channel = match upstream_channel {
@@ -346,6 +354,88 @@ impl server::Handler for LocalSshProxyHandler {
             .await;
         });
         reply.accept().await;
+        Ok(())
+    }
+
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: Channel<Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if u16::try_from(port_to_connect)
+            .ok()
+            .filter(|port| *port != 0)
+            .is_none()
+        {
+            debug_log(format!(
+                "rejecting local direct-tcpip request with invalid port {port_to_connect}"
+            ));
+            reply.reject(ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        }
+        let Ok(permit) = Arc::clone(&self.direct_tcpip_permits).try_acquire_owned() else {
+            debug_log(format!(
+                "rejecting local direct-tcpip request {host_to_connect}:{port_to_connect}: channel limit reached"
+            ));
+            reply.reject(ChannelOpenFailure::ResourceShortage).await;
+            return Ok(());
+        };
+        let host_to_connect = host_to_connect.to_string();
+        let originator_address = originator_address.to_string();
+        let upstream_session = Arc::clone(&self.upstream_session);
+        let cancellation = self.cancellation.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            debug_log(format!(
+                "forwarding local direct-tcpip request {host_to_connect}:{port_to_connect} from \
+                 {originator_address}:{originator_port}"
+            ));
+            let upstream_channel = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+                result = async {
+                    let session_guard = upstream_session.read().await;
+                    session_guard
+                        .channel_open_direct_tcpip(
+                            host_to_connect.clone(),
+                            port_to_connect,
+                            originator_address.clone(),
+                            originator_port,
+                        )
+                        .await
+                } => result,
+            };
+            let upstream_channel = match upstream_channel {
+                Ok(channel) => channel,
+                Err(russh::Error::ChannelOpenFailure(reason)) => {
+                    debug_log(format!(
+                        "upstream rejected direct-tcpip {host_to_connect}:{port_to_connect}: {reason:?}"
+                    ));
+                    reply.reject(reason).await;
+                    return;
+                }
+                Err(error) => {
+                    debug_log(format!(
+                        "failed to open upstream direct-tcpip {host_to_connect}:{port_to_connect}: {error}"
+                    ));
+                    reply.reject(ChannelOpenFailure::ConnectFailed).await;
+                    return;
+                }
+            };
+            reply.accept().await;
+            if let Err(error) = bridge_ssh_channels(channel, upstream_channel, cancellation).await {
+                debug_log(format!(
+                    "local direct-tcpip bridge for {host_to_connect}:{port_to_connect} failed: {error:#}"
+                ));
+            }
+        });
         Ok(())
     }
 

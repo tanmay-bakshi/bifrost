@@ -7,7 +7,7 @@ use russh::client;
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::RwLock;
 
 use crate::debug::debug_log;
 
@@ -57,15 +57,15 @@ where
 }
 
 async fn wait_for_client_transport_close(
-    session: &Arc<AsyncMutex<client::Handle<NoopClientHandler>>>,
+    session: &Arc<RwLock<client::Handle<NoopClientHandler>>>,
 ) -> Result<()> {
     loop {
         let is_closed = {
-            let session_guard = session.lock().await;
+            let session_guard = session.read().await;
             session_guard.is_closed()
         };
         if is_closed {
-            let mut session = session.lock().await;
+            let mut session = session.write().await;
             return (&mut *session).await.context("SSH client transport failed");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -123,7 +123,7 @@ impl ConsumerSsh {
     {
         let allowed_public_key = private_key.public_key().clone();
         let session = connect_authenticated_client_transport(io, username, private_key).await?;
-        let session = Arc::new(AsyncMutex::new(session));
+        let session = Arc::new(RwLock::new(session));
         let ssh_proxy_listener = start_ssh_proxy_listener(
             Arc::clone(&session),
             Arc::clone(&self.listener),

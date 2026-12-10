@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use anyhow::Result;
 use russh::client;
 use russh::keys::{PublicKey, ssh_key};
@@ -35,3 +37,5 @@ pub(super) fn same_public_key(left: &PublicKey, right: &PublicKey) -> bool {
 pub(super) const SSH_EXTENDED_DATA_STDERR: u32 = 1;
 pub(super) const SESSION_INPUT_CHANNEL_CAPACITY: usize = 32;
 pub(super) const SESSION_OUTPUT_CHANNEL_CAPACITY: usize = 32;
+pub(super) const MAX_DIRECT_TCPIP_CHANNELS: usize = 256;
+pub(super) const DIRECT_TCPIP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
